@@ -1,18 +1,24 @@
+/**
+ * @file esp32.c
+ * @brief ESP-AT 串口驱动及 WiFi、SNTP、HTTP 命令封装。
+ */
+
 #include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
 #include <stdio.h>
-#include "usart.h"
-#include "delay.h"
+#include <string.h>
+
+#include "cmsis_os.h"
+
 #include "esp32.h"
-#include "weather.h"
-#include "page.h"
+#include "usart.h"
 
-#define ESP_AT_DEBUG    1   // 调试模式，打印 AT 命令和应答(0: 关闭, 1: 开启)
+#define ARRAY_SIZE(array)                (sizeof(array) / sizeof((array)[0]))
 
-#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
-
-extern UART_HandleTypeDef huart1;
+#define ESP_RESPONSE_SIZE                2048U
+#define ESP_RX_RING_SIZE                 1024U
+#define ESP_UART_TX_TIMEOUT_MS           200U
+#define ESP_COMMAND_RETRY_COUNT          2U
 
 typedef enum
 {
@@ -26,10 +32,10 @@ typedef enum
 typedef struct
 {
     at_ack_t ack;
-    const char *string;
+    const char *text;
 } at_ack_match_t;
 
-static const at_ack_match_t at_ack_matches[] = 
+static const at_ack_match_t ack_matches[] =
 {
     {AT_ACK_OK, "OK\r\n"},
     {AT_ACK_ERROR, "ERROR\r\n"},
@@ -37,287 +43,389 @@ static const at_ack_match_t at_ack_matches[] =
     {AT_ACK_READY, "ready\r\n"},
 };
 
-static char rxbuf[1024];
-static bool esp_at_wait_boot(uint32_t timeout);
+static char response_buffer[ESP_RESPONSE_SIZE];
+static uint8_t rx_ring[ESP_RX_RING_SIZE];
+static volatile uint16_t rx_head;
+static volatile uint16_t rx_tail;
+static volatile bool rx_overflow;
+static uint8_t rx_byte;
 
-// printf 重定向到串口2（调试口），串口1 专用于 ESP32 AT 通信
-int fputc(int ch, FILE *f)
+static bool wait_for_boot(uint32_t timeout_ms);
+
+void esp_at_rx_restart(void)
 {
-    HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, 100);
-    return ch;
+    (void)HAL_UART_Receive_IT(&huart1, &rx_byte, 1U);
 }
 
-// 发送 AT 命令（自动补 CRLF）
-static void esp_at_usart_write(const char *data)
+void esp_at_rx_isr(void)
 {
-    if (data == NULL)
-        return;
+    uint16_t next = (uint16_t)((rx_head + 1U) % ESP_RX_RING_SIZE);
 
-    HAL_UART_Transmit(&huart1, (uint8_t *)data, (uint16_t)strlen(data), HAL_MAX_DELAY);
-    HAL_UART_Transmit(&huart1, (uint8_t *)"\r\n", 2, HAL_MAX_DELAY);
+    if (next != rx_tail)
+    {
+        rx_ring[rx_head] = rx_byte;
+        rx_head = next;
+    }
+    else
+    {
+        rx_overflow = true;
+    }
+
+    esp_at_rx_restart();
 }
 
-// ESP32 初始化（AT 测试 → RESTORE → 等待 ready）
-bool esp_at_init(void)
+static bool receive_byte(uint8_t *byte)
 {
-    if (!esp_at_wait_boot(3000))//等待AT初始化完成
+    if (rx_tail == rx_head)
+    {
         return false;
-    if (!esp_at_write_command("AT+RESTORE", 2000))
-        return false;
-    if (!esp_at_wait_ready(5000))
-        return false;
+    }
 
+    *byte = rx_ring[rx_tail];
+    rx_tail = (uint16_t)((rx_tail + 1U) % ESP_RX_RING_SIZE);
     return true;
 }
 
-// 匹配应答字符串并返回对应 ACK 类型
-static at_ack_t match_internal_ack(const char *str)
+static void flush_receive_buffer(void)
 {
-    for (uint32_t i = 0; i < ARRAY_SIZE(at_ack_matches); i++)
-    {
-        if (strcmp(str, at_ack_matches[i].string) == 0)
-            return at_ack_matches[i].ack;
-    }
-
-    return AT_ACK_NONE;
+    rx_tail = rx_head;
+    rx_overflow = false;
 }
 
-// 等待接收应答，按行匹配并带超时
-static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
+static bool write_line(const char *text)
 {
-    uint32_t rxlen = 0;
-    const char *line = rxbuf;
-    uint64_t start = HAL_GetTick();
+    size_t length;
 
-    rxbuf[0] = '\0';
-    while (rxlen < sizeof(rxbuf) - 1)
+    if (text == NULL)
     {
-        uint32_t elapsed = (uint32_t)(HAL_GetTick() - start);
-        if (elapsed >= timeout)
-            return AT_ACK_NONE;
+        return false;
+    }
 
-        uint8_t ch;
-        if (HAL_UART_Receive(&huart1, &ch, 1, timeout - elapsed) != HAL_OK)
-            return AT_ACK_NONE;
+    length = strlen(text);
+    if (length > UINT16_MAX)
+    {
+        return false;
+    }
 
-        rxbuf[rxlen++] = (char)ch;
-        rxbuf[rxlen] = '\0';
-        if (rxbuf[rxlen - 1] == '\n')
+    if (HAL_UART_Transmit(&huart1, (uint8_t *)text, (uint16_t)length,
+                          ESP_UART_TX_TIMEOUT_MS) != HAL_OK)
+    {
+        return false;
+    }
+
+    return HAL_UART_Transmit(&huart1, (uint8_t *)"\r\n", 2U,
+                             ESP_UART_TX_TIMEOUT_MS) == HAL_OK;
+}
+
+static at_ack_t match_ack(const char *line)
+{
+    for (uint32_t index = 0U; index < ARRAY_SIZE(ack_matches); index++)
+    {
+        if (strcmp(line, ack_matches[index].text) == 0)
         {
-            at_ack_t ack = match_internal_ack(line);
-            if (ack != AT_ACK_NONE)
-                return ack;
-            line = rxbuf + rxlen;
+            return ack_matches[index].ack;
         }
     }
 
     return AT_ACK_NONE;
 }
 
-// 等待模块返回 ready
-bool esp_at_wait_ready(uint32_t timeout)
+static at_ack_t wait_for_response(uint32_t timeout_ms)
 {
-    return esp_at_usart_wait_receive(timeout) == AT_ACK_READY;
+    uint32_t length = 0U;
+    uint32_t started = HAL_GetTick();
+    const char *line = response_buffer;
+
+    response_buffer[0] = '\0';
+    while (length < sizeof(response_buffer) - 1U)
+    {
+        uint8_t byte;
+
+        if (rx_overflow)
+        {
+            return AT_ACK_NONE;
+        }
+
+        if (!receive_byte(&byte))
+        {
+            if ((uint32_t)(HAL_GetTick() - started) >= timeout_ms)
+            {
+                return AT_ACK_NONE;
+            }
+
+            osDelay(1U);
+            continue;
+        }
+
+        response_buffer[length++] = (char)byte;
+        response_buffer[length] = '\0';
+
+        if (byte == '\n')
+        {
+            at_ack_t ack = match_ack(line);
+            if (ack != AT_ACK_NONE)
+            {
+                return ack;
+            }
+
+            line = response_buffer + length;
+        }
+    }
+
+    return AT_ACK_NONE;
 }
 
-// 发送 AT 命令并等待 OK 应答
-bool esp_at_write_command(const char *command, uint32_t timeout)
+bool esp_at_write_command(const char *command, uint32_t timeout_ms)
 {
-#if ESP_AT_DEBUG
-    printf("[DEBUG] Send: %s\n", command);
-#endif
+    if (command == NULL || timeout_ms == 0U)
+    {
+        return false;
+    }
 
-    esp_at_usart_write(command);
-    at_ack_t ack = esp_at_usart_wait_receive(timeout);
+    for (uint32_t attempt = 0U; attempt < ESP_COMMAND_RETRY_COUNT; attempt++)
+    {
+        at_ack_t ack;
 
-#if ESP_AT_DEBUG
-    printf("[DEBUG] Response:\n%s\n", rxbuf);
-#endif
+        flush_receive_buffer();
+        if (!write_line(command))
+        {
+            return false;
+        }
 
-    return ack == AT_ACK_OK;
+        ack = wait_for_response(timeout_ms);
+        if (ack == AT_ACK_OK)
+        {
+            return true;
+        }
+
+        if (ack != AT_ACK_BUSY)
+        {
+            return false;
+        }
+
+        osDelay(100U);
+    }
+
+    return false;
 }
 
-// 获取最近一次应答缓冲区
 const char *esp_at_get_response(void)
 {
-    return rxbuf;
+    return response_buffer;
 }
 
-// 等待模块引导完成（发送 AT 命令并等待 OK 应答）
-static bool esp_at_wait_boot(uint32_t timeout)
+static bool wait_for_boot(uint32_t timeout_ms)
 {
-    for(int t = 0; t < timeout; t += 100)
+    uint32_t started = HAL_GetTick();
+
+    while ((uint32_t)(HAL_GetTick() - started) < timeout_ms)
     {
-        if (esp_at_write_command("AT", 100))
+        if (esp_at_write_command("AT", 250U))
+        {
             return true;
+        }
+
+        osDelay(100U);
     }
+
     return false;
 }
 
-// 设置 WiFi 模式为 station
+bool esp_at_init(void)
+{
+    flush_receive_buffer();
+    esp_at_rx_restart();
+    return wait_for_boot(3000U);
+}
+
 bool esp_at_wifi_init(void)
 {
-    return esp_at_write_command("AT+CWMODE=1", 2000);
+    return esp_at_write_command("AT+CWMODE=1", 2000U);
 }
 
-// 连接 WiFi（可附带 MAC）
-bool esp_at_connect_wifi(const char *ssid, const char *pwd, const char *mac)
+bool esp_at_connect_wifi(const char *ssid, const char *password, const char *mac)
 {
-    if (ssid == NULL || pwd == NULL)
+    char command[192];
+    int length;
+
+    if (ssid == NULL || password == NULL)
+    {
         return false;
+    }
 
-    char cmd[128];
-    int len = snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ssid, pwd);
-    if (mac)
-        snprintf(cmd + len, sizeof(cmd) - len, ",\"%s\"", mac);
+    length = snprintf(command, sizeof(command),
+                      "AT+CWJAP=\"%s\",\"%s\"", ssid, password);
+    if (length < 0 || (size_t)length >= sizeof(command))
+    {
+        return false;
+    }
 
-    return esp_at_write_command(cmd, 5000);
+    if (mac != NULL)
+    {
+        int appended = snprintf(command + length, sizeof(command) - (size_t)length,
+                                ",\"%s\"", mac);
+        if (appended < 0 || (size_t)appended >= sizeof(command) - (size_t)length)
+        {
+            return false;
+        }
+    }
+
+    return esp_at_write_command(command, 15000U);
 }
 
-// 解析 +CWSTATE 应答，提取连接状态和 SSID
-static bool parse_cwstate_response(const char *response, esp_wifi_info_t *info)
+static bool parse_connection_state(const char *response, esp_wifi_info_t *info)
 {
-    // AT+CWSTATE?
-    // +CWSTATE:2,"HONOR 200 Prom"
+    int state;
+    const char *line = strstr(response, "+CWSTATE:");
 
-    // OK
-    response = strstr(response, "+CWSTATE:");
-    if (response == NULL)
+    if (line == NULL || sscanf(line, "+CWSTATE:%d", &state) != 1)
+    {
         return false;
+    }
 
-    int wifi_state;
-    if (sscanf(response, "+CWSTATE:%d,\"%63[^\"]", &wifi_state, info->ssid) != 2)
-        return false;
+    info->connected = state == 2;
+    if (!info->connected)
+    {
+        info->ssid[0] = '\0';
+        return true;
+    }
 
-    info->connected = (wifi_state == 2);
-
-    return true;
+    return sscanf(line, "+CWSTATE:%d,\"%63[^\"]", &state, info->ssid) == 2;
 }
 
-// 解析 +CWJAP 应答，提取 AP 信息
-static bool parse_cwjap_response(const char *response, esp_wifi_info_t *info)
+static bool parse_access_point(const char *response, esp_wifi_info_t *info)
 {
-    // AT+CWJAP?
-    // +CWJAP:"HONOR 200 Prom","aa:a2:6c:2b:f8:ee",11,-23,0,1,3,0,1
+    const char *line = strstr(response, "+CWJAP:");
 
-    // OK
-    response = strstr(response, "+CWJAP:");
-    if (response == NULL)
+    if (line == NULL)
+    {
         return false;
+    }
 
-    if (sscanf(response, "+CWJAP:\"%63[^\"]\",\"%17[^\"]\",%d,%d", info->ssid, info->bssid, &info->channel, &info->rssi) != 4)
-        return false;
-
-    return true;
+    return sscanf(line, "+CWJAP:\"%63[^\"]\",\"%17[^\"]\",%d,%d",
+                  info->ssid, info->bssid, &info->channel, &info->rssi) == 4;
 }
 
-// 查询并解析 WiFi 连接信息
 bool esp_at_get_wifi_info(esp_wifi_info_t *info)
 {
-    if (!esp_at_write_command("AT+CWSTATE?", 2000))
-        return false;
-
-    if (!parse_cwstate_response(esp_at_get_response(), info))
-        return false;
-
-    if(info->connected == true)
+    if (info == NULL)
     {
-        if (!esp_at_write_command("AT+CWJAP?", 2000))
-        return false;
-
-        if (!parse_cwjap_response(esp_at_get_response(), info))
         return false;
     }
-    
+
+    memset(info, 0, sizeof(*info));
+    if (!esp_at_write_command("AT+CWSTATE?", 2000U) ||
+        !parse_connection_state(esp_at_get_response(), info))
+    {
+        return false;
+    }
+
+    if (info->connected && esp_at_write_command("AT+CWJAP?", 2000U))
+    {
+        (void)parse_access_point(esp_at_get_response(), info);
+    }
+
     return true;
 }
 
-// 查询 WiFi 是否已连接
-bool wifi_is_connected(void)
-{
-    esp_wifi_info_t info;
-    if (esp_at_get_wifi_info(&info))
-    {
-        return info.connected;
-    }
-    return false;
-}
-
-// 配置 SNTP（时区 8，东八区）
 bool esp_at_sntp_init(void)
 {
-    if (!esp_at_write_command("AT+CIPSNTPCFG=1,8", 2000))
-        return false;
-
-    return true;
+    return esp_at_write_command("AT+CIPSNTPCFG=1,8", 2000U);
 }
 
-// 英文月份缩写转数字
-static uint8_t month_str_to_num(const char *month_str)
+static uint8_t month_number(const char *month)
 {
-    const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", 
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    for (uint8_t i = 0; i < 12; i++)
+    static const char *const months[] =
     {
-        if (strcmp(month_str, months[i]) == 0)
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+
+    for (uint8_t index = 0U; index < ARRAY_SIZE(months); index++)
+    {
+        if (strcmp(month, months[index]) == 0)
         {
-            return i + 1;
+            return (uint8_t)(index + 1U);
         }
     }
-    return 0;
+
+    return 0U;
 }
 
-// 英文星期缩写转数字
-static uint8_t weekday_str_to_num(const char *weekday_str)
+static uint8_t weekday_number(const char *weekday)
 {
-    const char *weekdays[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    for (uint8_t i = 0; i < 7; i++) {
-        if (strcmp(weekday_str, weekdays[i]) == 0)
+    static const char *const weekdays[] =
+    {
+        "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+    };
+
+    for (uint8_t index = 0U; index < ARRAY_SIZE(weekdays); index++)
+    {
+        if (strcmp(weekday, weekdays[index]) == 0)
         {
-            return i + 1;
+            return (uint8_t)(index + 1U);
         }
     }
-    return 0;
+
+    return 0U;
 }
 
-// 解析 +CIPSNTPTIME 应答，提取日期时间
-static bool parse_cipsntptime_response(const char *response, esp_date_time_t *date)
+static bool parse_network_time(const char *response, esp_date_time_t *date)
 {
-    char weekday_str[8];
-    char month_str[4];
-    response = strstr(response, "+CIPSNTPTIME:");
-    if (sscanf(response, "+CIPSNTPTIME:%3s %3s %hhu %hhu:%hhu:%hhu %hu", 
-               weekday_str, month_str, 
-               &date->day, &date->hour, &date->minute, &date->second, &date->year) != 7)
+    char weekday[4];
+    char month[4];
+    const char *line = strstr(response, "+CIPSNTPTIME:");
+
+    if (line == NULL)
+    {
         return false;
+    }
 
-    date->weekday = weekday_str_to_num(weekday_str);
-    date->month = month_str_to_num(month_str);
+    if (sscanf(line, "+CIPSNTPTIME:%3s %3s %hhu %hhu:%hhu:%hhu %hu",
+               weekday, month, &date->day, &date->hour, &date->minute,
+               &date->second, &date->year) != 7)
+    {
+        return false;
+    }
 
-    return true;
+    date->weekday = weekday_number(weekday);
+    date->month = month_number(month);
+    return date->weekday != 0U && date->month != 0U;
 }
 
-// 获取网络时间
 bool esp_at_sntp_get_time(esp_date_time_t *date)
 {
-    if (!esp_at_write_command("AT+CIPSNTPTIME?", 2000))
+    if (date == NULL || !esp_at_write_command("AT+CIPSNTPTIME?", 2000U))
+    {
         return false;
+    }
 
-    if (!parse_cipsntptime_response(esp_at_get_response(), date))
-        return false;
-
-    return true;
+    memset(date, 0, sizeof(*date));
+    return parse_network_time(esp_at_get_response(), date);
 }
 
-// 发送 HTTP GET 请求并返回应答
 const char *esp_at_http_get(const char *url)
 {
-    // AT+HTTPCLIENT=2,1,"https://api.seniverse.com/v3/weather/now.json?key=SqBhSRMmPB7-70QzD&location=Shaoguan&language=en&unit=c",,,2
-    // +HTTPCLIENT:274,{"results":[{"location":{"id":"WS2V1N2FZZ77","name":"Shaoguan","country":"CN","path":"Shaoguan,Shaoguan,Guangdong,China","timezone":"Asia/Shanghai","timezone_offset":"+08:00"},"now":{"text":"Foggy","code":"30","temperature":"27"},"last_update":"2026-09-20T23:04:11+08:00"}]}
+    char command[384];
+    int length;
 
-    // OK
-    char *txbuf = rxbuf;
-    snprintf(txbuf, sizeof(rxbuf), "AT+HTTPCLIENT=2,1,\"%s\",,,2", url);
-    bool ret = esp_at_write_command(txbuf, 5000);
-    return ret ? esp_at_get_response() : NULL;
+    if (url == NULL)
+    {
+        return NULL;
+    }
+
+    length = snprintf(command, sizeof(command),
+                      "AT+HTTPCLIENT=2,1,\"%s\",,,2", url);
+    if (length < 0 || (size_t)length >= sizeof(command))
+    {
+        return NULL;
+    }
+
+    if (!esp_at_write_command(command, 15000U) ||
+        strstr(response_buffer, "+HTTPCLIENT:") == NULL)
+    {
+        return NULL;
+    }
+
+    return response_buffer;
 }

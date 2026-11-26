@@ -1,67 +1,45 @@
-#include <stdio.h>
-#include <stdint.h>
-#include "stm32f4xx_hal.h"
+#include <stddef.h>
+
+#include "app_config.h"
 #include "wifi.h"
-#include "esp32.h"
-#include "page.h"
 
-// WiFi初始化
-void wifi_init(void)
+bool wifi_prepare(void)
 {
-    if(!esp_at_init())
-    {
-        printf("[AT] init failed\n");
-        goto err;
-    }
-    printf("[AT] inited\n");
-
-    if(!esp_at_wifi_init())
-    {
-        printf("[WiFi] init failed\n");
-        goto err;
-    }
-    printf("[WiFi] inited\n");  
-
-	if(!esp_at_sntp_init())
-    {
-        printf("[SNTP] init failed\n");
-        goto err;   
-    }
-    printf("[SNTP] inited\n");  
-    return;
-
-err:
-    //printf("[WIFI] init failed\n");
-    error_page("wireless init failed");
-    while (1)
-    {
-        ;//printf("AT Error\r\n");
-        //HAL_Delay(1000);
-    }
+    return esp_at_init() &&
+           esp_at_wifi_init() &&
+           esp_at_sntp_init();
 }
 
-// WiFi等待连接
-void wifi_wait_connect(void)
+bool wifi_connect(esp_wifi_info_t *info)
 {
-    printf("[WiFi] connecting\n");
-    esp_at_connect_wifi(WIFI_SSID, WIFI_PASSWD, NULL);
-    for(uint32_t t = 0; t < 10 * 1000; t += 100)
+    esp_wifi_info_t current = {0};
+
+    if (info == NULL)
     {
-        HAL_Delay(100);
-        esp_wifi_info_t wifi_info = {0};
-        if(esp_at_get_wifi_info(&wifi_info) && wifi_info.connected)
-        {
-            printf("[WiFi] connected\n");
-            printf("[WIFI] SSID: %s, BSSID: %s, Channel: %d, RSSI: %d\n",
-                wifi_info.ssid, wifi_info.bssid, wifi_info.channel, wifi_info.rssi);
-            return;
-        }
+        return false;
     }
-    printf("[WiFi] connection timeout\n");
-    error_page("wireless connect failed");
-    while (1)
+
+    if (esp_at_get_wifi_info(&current) && current.connected)
     {
-        ;//printf("AT Error\r\n");
-        //HAL_Delay(1000);
+        *info = current;
+        return true;
     }
+
+    if (!esp_at_connect_wifi(APP_WIFI_SSID, APP_WIFI_PASSWORD, NULL))
+    {
+        return false;
+    }
+
+    if (!esp_at_get_wifi_info(&current) || !current.connected)
+    {
+        return false;
+    }
+
+    *info = current;
+    return true;
+}
+
+bool wifi_get_info(esp_wifi_info_t *info)
+{
+    return info != NULL && esp_at_get_wifi_info(info);
 }

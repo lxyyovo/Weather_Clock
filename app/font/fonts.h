@@ -66,14 +66,8 @@ extern const font_chinese_t chinese_model_76[];
 /* 128x128 pixel RGB565 image */
 extern const uint16_t saber[][128];
 
-/* 160x160 pixel RGB565 image */
-extern const unsigned char gImage_error[51200]; 
-
 /* 180x180 pixel RGB565 image */
 extern const unsigned char gImage_hua[64800];
-
-/* 180x164 pixel RGB565 image */
-extern const unsigned char gImage_wifi[59040];
 
 /* 240x240 pixel RGB565 image 
 extern const uint16_t knky[][240];

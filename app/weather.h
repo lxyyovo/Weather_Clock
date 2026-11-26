@@ -1,5 +1,5 @@
-#ifndef _weather_h
-#define _weather_h
+#ifndef APP_WEATHER_H
+#define APP_WEATHER_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,4 +15,4 @@ typedef struct
 
 bool parse_seniverse_response(const char *response, weather_info_t *info);
 
-#endif
+#endif /* APP_WEATHER_H */

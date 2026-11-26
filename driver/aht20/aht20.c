@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "stm32f4xx_hal.h"
+#include "cmsis_os.h"
 #include "aht20.h"
 
 /* AHT20 7 位地址 0x38，HAL 使用 8 位形式（左移一位）*/
@@ -20,7 +21,7 @@ static bool aht20_is_ready(void);
 
 bool aht20_init(void)
 {
-    HAL_Delay(40);
+    osDelay(40);
     if (aht20_is_ready())
         return true;
 
@@ -29,7 +30,7 @@ bool aht20_init(void)
 
     for (uint32_t t = 0; t < 100; t++)
     {
-        HAL_Delay(1);
+        osDelay(1);
         if (aht20_is_ready())
             return true;
     }
@@ -85,7 +86,7 @@ bool aht20_wait_for_measurement(void)
 {
     for (uint32_t t = 0; t < 200; t++)
     {
-        HAL_Delay(1);
+        osDelay(1);
         if (!aht20_is_busy())
             return true;
     }

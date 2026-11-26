@@ -1,8 +1,12 @@
-#ifndef _wifi_h
-#define _wifi_h
+#ifndef APP_WIFI_H
+#define APP_WIFI_H
 
+#include <stdbool.h>
 
-void wifi_init(void);
-void wifi_wait_connect(void);
+#include "esp32.h"
 
-#endif
+bool wifi_prepare(void);
+bool wifi_connect(esp_wifi_info_t *info);
+bool wifi_get_info(esp_wifi_info_t *info);
+
+#endif /* APP_WIFI_H */

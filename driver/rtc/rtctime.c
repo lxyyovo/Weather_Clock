@@ -40,20 +40,30 @@ static void _rtc_get_time_once(rtc_date_time_t *date_time)
 void rtc_set_time(const rtc_date_time_t *date_time)
 {
     rtc_date_time_t rtime;
-    do {
+    // 写完后等寄存器同步再回读校验，最多试 5 次，避免 RTC 异常时死循环
+    for (uint32_t retry = 0; retry < 5; retry++)
+    {
         _rtc_set_time_once(date_time);
-        HAL_Delay(5);
+        HAL_Delay(2);
         _rtc_get_time_once(&rtime);
-    } while (date_time->second != rtime.second);
+        if (date_time->second == rtime.second)
+            return;
+    }
 }
 
 void rtc_get_time(rtc_date_time_t *date_time)
 {
     rtc_date_time_t time1, time2;
-    do {
-        _rtc_get_time_once(&time1);
+
+    // 连续读两次，一致才认为跨秒边界读稳了；最多试 3 次
+    _rtc_get_time_once(&time1);
+    for (uint32_t retry = 0; retry < 3; retry++)
+    {
         _rtc_get_time_once(&time2);
-    } while (memcmp(&time1, &time2, sizeof(rtc_date_time_t)) != 0);
+        if (memcmp(&time1, &time2, sizeof(rtc_date_time_t)) == 0)
+            break;
+        time1 = time2;
+    }
 
     memcpy(date_time, &time1, sizeof(rtc_date_time_t));
 }

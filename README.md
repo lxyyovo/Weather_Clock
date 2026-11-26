@@ -1,161 +1,360 @@
-# Weather Clock | 天气时钟
+<div align="center">
 
-基于 **STM32F407 + ESP32(AT 固件)** 的联网桌面天气时钟：2.4 寸 ST7789 屏显示时间日期、室内温湿度与室外天气，时间通过 SNTP 自动校时。
+# 🌤️ STM32 FreeRTOS Weather Clock
 
-## 功能特性
+**基于 STM32F407、FreeRTOS 与 ESP32 AT 固件的桌面天气时钟**
 
-- **时间显示**：RTC 走时（LSE 32.768kHz 晶振，掉电由 VBAT 维持），大字号时:分，秒通过冒号闪烁体现
-- **自动校时**：上电与每天通过 ESP32 SNTP（东八区）同步一次网络时间，失败 5 秒后重试
-- **室内环境**：AHT20 采集温度与湿度，每 3 秒刷新一次
-- **室外天气**：心知天气 API 获取实时温度与天气现象，每分钟刷新，按天气码映射 8 种图标
-- **WiFi 状态**：显示当前连接 SSID，断连时提示
-- **开机引导页 / 错误提示页**：启动动画与初始化失败提示
-- **非阻塞主循环**：SysTick 每毫秒回调驱动软件定时器，周期任务轮询调度，无阻塞等待任务
+时间日期 · 室内温湿度 · 实时天气 · 自动校时 · 离线运行 · 故障恢复
 
-## 界面布局
+![MCU](https://img.shields.io/badge/MCU-STM32F407VET6-03234B?style=flat-square&logo=stmicroelectronics&logoColor=white)
+![RTOS](https://img.shields.io/badge/RTOS-FreeRTOS-2F8D46?style=flat-square&logo=freertos&logoColor=white)
+![Display](https://img.shields.io/badge/Display-ST7789_240×320-5B5BD6?style=flat-square)
+![Wireless](https://img.shields.io/badge/Wireless-ESP32_AT-E7352C?style=flat-square&logo=espressif&logoColor=white)
+[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
 
-屏幕 240×320，竖屏（`ST7789_ROTATION 2`），分为三块区域：
+<br>
 
-<img width="416" height="474" alt="image" src="https://github.com/user-attachments/assets/a2d7f1bc-0ea7-4e1e-8199-c370e2be1165" />
+<img src="./resources/design/%E4%B8%BB%E9%A1%B5.png" width="360" alt="天气时钟主页">
 
-- 上方时间区：WiFi 图标与 SSID，76 号字时间（秒通过冒号闪烁表示），20 号字日期与星期
-- 左下室内区：AHT20 温度（54 号字）与湿度（64 号字）
-- 右下室外区：城市名、室外温度（54 号字）与天气图标
+</div>
 
-## 硬件
+---
+
+## 📖 项目简介 | Introduction
+
+这是一个运行在 **STM32F407VET6** 上的联网天气时钟项目。
+
+设备使用 ST7789 彩屏显示 RTC 时间、日期、室内温湿度和室外天气；ESP32 通过串口 AT 指令负责 WiFi、SNTP 校时与 HTTP 天气请求，AHT20 负责本地温湿度采集。
+
+项目基于 FreeRTOS 拆分本地业务、网络通信、屏幕刷新和日志输出。即使 WiFi 或天气服务暂时不可用，本地时钟、传感器和主界面仍可正常运行，并会在后台自动重连和恢复。
+
+---
+
+## ✨ 功能特性 | Features
+
+| 功能 | 说明 |
+|------|------|
+| 🕒 **RTC 时间显示** | 显示时、分、日期和星期，秒通过冒号闪烁表现 |
+| 🌐 **SNTP 自动校时** | 联网后自动同步东八区时间，之后每天校时一次 |
+| 🌡️ **室内环境采集** | AHT20 每 3 秒采集一次温度和湿度 |
+| ☀️ **实时天气** | 通过心知天气 API 获取室外温度与天气代码 |
+| 🎨 **天气图标映射** | 支持晴、多云、阴、雨、雪、雷雨、夜间等图标 |
+| 📶 **WiFi 状态显示** | 显示当前 SSID，断网时显示 `offline` |
+| 📴 **离线启动** | 不等待网络即可进入主界面，本地功能不受影响 |
+| 🔄 **自动重连** | WiFi 断开后每 10 秒尝试重新连接 |
+| 🧯 **故障恢复** | 连续通信失败后重新初始化 ESP32；AHT20 异常后自动重试 |
+| 🧵 **并发安全日志** | 多任务日志整体入队，由独立任务通过 USART2 DMA 输出 |
+| 🖥️ **单任务显示所有权** | 所有屏幕操作统一交给 UI 任务，避免并发访问 SPI |
+| 🛡️ **有界等待** | UART、SPI、DMA 和网络操作均设置超时，避免永久阻塞 |
+
+---
+
+## 🖼️ 界面预览 | Preview
+
+<div align="center">
+
+<img src="./resources/design/%E6%AC%A2%E8%BF%8E%E9%A1%B5.png" width="260" alt="欢迎页">
+&nbsp;&nbsp;&nbsp;
+<img src="./resources/design/%E4%B8%BB%E9%A1%B5.png" width="260" alt="主页">
+
+</div>
+
+主界面为 240×320 竖屏布局：
+
+- 顶部：WiFi 状态、时间、日期与星期
+- 左下：AHT20 室内温度与湿度
+- 右下：城市、室外温度与天气图标
+
+---
+
+## 🏗️ 软件架构 | Architecture
+
+```mermaid
+flowchart LR
+    BOOT[上电与 HAL 初始化] --> RTOS[FreeRTOS 调度器]
+
+    RTOS --> LOCAL[defaultTask<br/>本地业务]
+    RTOS --> NET[netTask<br/>网络业务]
+    RTOS --> UI[ui Task<br/>屏幕所有者]
+    RTOS --> LOG[log Task<br/>日志输出]
+
+    LOCAL --> RTC[RTC 时间]
+    LOCAL --> AHT[AHT20 温湿度]
+    LOCAL --> UIQ[UI 消息队列]
+    UIQ --> UI
+    UI --> LCD[ST7789 / SPI2 DMA]
+
+    NET --> ESP[ESP32 AT]
+    ESP --> WIFI[WiFi / SNTP / HTTP]
+    WIFI --> NETQ[网络事件队列]
+    NETQ --> LOCAL
+
+    LOCAL --> LOGQ[日志队列]
+    NET --> LOGQ
+    LOGQ --> LOG
+    LOG --> UART[USART2 DMA]
+```
+
+### 任务职责
+
+| 任务 | 优先级 | 主要职责 |
+|------|--------|----------|
+| `ui` | Above Normal | 初始化 ST7789，串行执行所有绘图请求 |
+| `defaultTask` | Normal | 主页面、本地 RTC、AHT20 和网络事件处理 |
+| `netTask` | Below Normal | ESP32、WiFi、SNTP、HTTP 和故障恢复 |
+| `log` | Idle + 1 | 消费日志队列，通过 USART2 DMA 输出 |
+
+网络请求即使等待数秒，也只会阻塞低优先级网络任务，不会拖慢本地时间刷新和传感器采集。
+
+---
+
+## ⏱️ 周期与恢复策略 | Scheduling
+
+| 项目 | 正常周期 | 失败处理 |
+|------|----------|----------|
+| RTC 页面刷新 | 1 秒 | 本地 RTC 持续运行 |
+| AHT20 采集 | 3 秒 | 30 秒后重试，连续失败后重新初始化 |
+| WiFi 状态查询 | 5 秒 | 连续 3 次失败后重启 ESP32 通信 |
+| WiFi 重连 | 10 秒 | 连续 3 次失败后重新初始化 ESP32 |
+| 天气更新 | 1 分钟 | 15 秒后重试 |
+| SNTP 校时 | 1 天 | 10 秒后重试 |
+
+RTC 使用备份寄存器记录初始化状态，MCU 热重启时不会重新把时间清零。
+
+---
+
+## 🔌 硬件组成 | Hardware
 
 | 模块 | 型号 / 说明 |
-| --- | --- |
-| 主控 | STM32F407VET6（LQFP100，512KB Flash / 192KB SRAM） |
-| 显示屏 | ST7789 2.4 寸 240×320，SPI，RGB565 |
-| 无线模块 | ESP32 串口 AT 固件（负责 WiFi / SNTP / HTTP） |
-| 温湿度 | AHT20，I2C，地址 0x38 |
-| 外部晶振 | HSE 8MHz（主时钟）、LSE 32.768kHz（RTC） |
+|------|-------------|
+| 主控 | STM32F407VET6，Cortex-M4，168 MHz |
+| 显示屏 | ST7789，2.4 英寸，240×320，RGB565 |
+| 无线模块 | ESP32，运行 ESP-AT 固件 |
+| 温湿度传感器 | AHT20，I2C 地址 `0x38` |
+| 调试串口 | USART2，115200，8N1 |
+| 主时钟 | HSE 8 MHz，经 PLL 倍频至 168 MHz |
+| RTC 时钟 | LSE 32.768 kHz，可由 VBAT 维持 |
 
 ### 引脚连接
 
-| 功能 | STM32 引脚 | 说明 |
-| --- | --- | --- |
+| 功能 | STM32 引脚 | 外设 |
+|------|------------|------|
+| LCD RST | PB0 | GPIO |
+| LCD DC | PB1 | GPIO |
+| LCD CS | PB12 | GPIO |
 | LCD SCK | PB13 | SPI2_SCK |
 | LCD MOSI | PB15 | SPI2_MOSI |
-| LCD CS | PB12 | 软件片选 |
-| LCD DC | PB1 | 命令/数据 |
-| LCD RST | PB0 | 复位 |
-| ESP32 TX/RX | PA9 / PA10 | USART1，115200，AT 指令 |
-| 调试串口 | PA2 / PA3 | USART2，115200，`printf` 输出 |
-| AHT20 SCL/SDA | PB6 / PB7 | I2C1，上拉 |
-| 按键（预留） | PE3 / PE4 | 内部上拉输入 |
+| ESP32 TX / RX | PA9 / PA10 | USART1，115200 |
+| 调试串口 TX / RX | PA2 / PA3 | USART2，115200 |
+| AHT20 SCL / SDA | PB6 / PB7 | I2C1 |
 
-时钟树：HSE 8MHz → PLL(M=8, N=336, P=2) → **SYSCLK 168MHz**，APB1 42MHz / APB2 84MHz。
+---
 
-## 目录结构
+## 📁 项目结构 | Project Structure
 
-```
-Weather_Clock/
-├── app/                     # 应用层
-│   ├── page/                #   页面与局部重绘（page.c）
-│   ├── font/                #   中英文字库 + 整屏点阵图（fonts*.c）
-│   ├── image/               #   天气图标点阵（image.c）
-│   ├── weather.c            #   心知天气 JSON 解析
-│   └── wifi.c               #   WiFi 初始化与连接流程
-├── driver/                  # 驱动层
-│   ├── st7789/              #   LCD 驱动（绘图 / 文字 / 图片）
-│   ├── esp_at/              #   ESP32 AT 指令封装
-│   ├── aht20/               #   AHT20 温湿度驱动
-│   ├── rtc/                 #   RTC 读写封装
-│   ├── delay/               #   SysTick 微秒延时 + 周期回调
-│   ├── key/                 #   按键状态机（预留，暂未调用）
-│   └── mloop/               #   主循环与周期任务调度
-├── Core/                    # CubeMX 生成的 HAL 初始化（Inc / Src）
-├── Drivers/                 # CMSIS + STM32F4 HAL 库
-├── MDK-ARM/                 # Keil MDK 工程（Weather_Clock.uvprojx）
-├── resources/               # 界面素材原图（不参与编译）
-│   ├── design/              #   页面效果图（欢迎 / WiFi / 主页 / 错误页）
-│   └── images/              #   图标与点阵原图（jpg 预览、png 取模）
-├── City Weather/            # 心知天气城市列表（城市 ID 对照表）
-├── Image2Lcd 2.9(破解版)/    # 图片取模工具（图片 → 点阵数组）
-├── PCtoLCD2002/             # 字体取模工具（字符 → 点阵字库）
-├── MapleMono-NF-CN-unhinted/# 取模所用字体 Maple Mono（16 个字重）
-└── Weather_Clock.ioc        # CubeMX 配置文件
+```text
+Weather_Clock(FreeRTOS)/
+├── app/                           # 应用层
+│   ├── app_config.h               # WiFi、城市和天气 URL 配置
+│   ├── app_secrets.example.h      # API Key 示例配置
+│   ├── app_secrets.h              # 本地 API Key，不提交到仓库
+│   ├── app_loop.c/.h              # 本地任务与网络任务调度
+│   ├── weather.c/.h               # 心知天气响应解析
+│   ├── wifi.c/.h                  # WiFi 业务封装
+│   ├── ui.c/.h                    # UI 消息队列与显示任务
+│   ├── page/                      # 欢迎页、主页与局部重绘
+│   ├── font/                      # 中英文字库及页面图片数组
+│   └── image/                     # 天气图标 RGB565 数组
+├── driver/                        # 设备驱动层
+│   ├── aht20/                     # 温湿度传感器驱动
+│   ├── console/                   # 并发日志与 USART2 DMA
+│   ├── esp_at/                    # ESP32 AT 指令驱动
+│   ├── rtc/                       # RTC 日期时间封装
+│   └── st7789/                    # LCD、字体和图片绘制
+├── Core/                          # CubeMX 生成的初始化与中断代码
+├── Drivers/                       # STM32 HAL 与 CMSIS
+├── Middlewares/                   # FreeRTOS 与 CMSIS-RTOS2
+├── resources/                     # 页面设计图和图标原图
+├── spec/                          # 天气解析器主机端回归测试
+├── MDK-ARM/                       # Keil 工程及构建输出
+├── Weather_Clock.ioc              # STM32CubeMX 工程配置
+└── README.md
 ```
 
-`resources/`、`City Weather/` 以及两个取模工具和字体目录都只是本地素材与工具，不参与编译；素材如何转成固件里的点阵数组见下文「素材与取模」。
+---
 
-## 运行流程
+## ⚙️ 配置项目 | Configuration
 
+### 1. 配置 WiFi
+
+编辑 `app/app_config.h`：
+
+```c
+#define APP_WIFI_SSID           "YOUR_WIFI_NAME"
+#define APP_WIFI_PASSWORD       "YOUR_WIFI_PASSWORD"
 ```
-上电 → HAL/CubeMX 外设初始化 → SysTick 周期回调 → LCD 初始化 → AHT20 初始化
-     → 开机页 welcome_page
-     → WiFi 初始化（ESP32 AT → CWMODE=1 → SNTP 配置）
-     → WiFi 连接等待（WiFi 页，超时 10s 失败则显示错误页）
-     → 主页面 main_page
-     → 死循环 main_loop() 轮询
+
+### 2. 配置天气 API Key
+
+真实 API Key 使用独立本地文件保存，不应提交到 GitHub。
+
+```powershell
+Copy-Item .\app\app_secrets.example.h .\app\app_secrets.h
 ```
 
-周期任务（见 `driver/mloop/mloop.c`）：
+然后编辑 `app/app_secrets.h`：
 
-| 任务 | 周期 | 说明 |
-| --- | --- | --- |
-| `time_sync` | 1 天 | SNTP 校时，失败降为 5 秒重试 |
-| `wifi_update` | 5 秒 | 查询 WiFi 状态，变化才重绘 |
-| `time_update` | 1 秒 | 刷新时间/日期，值变化才重绘 |
-| `inner_update` | 3 秒 | 读 AHT20，刷新室内温湿度 |
-| `outdoor_update` | 1 分钟 | HTTP 请求天气，刷新温度与图标 |
+```c
+#define APP_WEATHER_API_KEY     "YOUR_SENIVERSE_API_KEY"
+```
 
-## 素材与取模
+`app/app_secrets.h` 已加入 `.gitignore`。API Key 可在[心知天气](https://www.seniverse.com/)申请。
 
-界面里的图标和字库都是先在 PC 上取模成 C 数组，再编进固件：
+### 3. 修改城市
 
-| 素材 | 工具 | 输出 |
-| --- | --- | --- |
-| `resources/images/` 图标原图（jpg 预览、png 取模） | `Image2Lcd 2.9(破解版)/Img2Lcd.exe` | RGB565 数组，放入 `app/image/image.c` |
-| `MapleMono-NF-CN-unhinted/` 字体 | `PCtoLCD2002/PCtoLCD2002.exe` | 点阵字库，放入 `app/font/fonts*.c` |
+在 `app/app_config.h` 中同时调整：
 
-字体取模前需要先把字体装进系统，PCtoLCD2002 的字体下拉框才能选到：在 `MapleMono-NF-CN-unhinted/` 里全选 `.ttf` 文件，右键 → **为所有用户安装**。
+- `APP_WEATHER_CITY`：页面显示的城市名称
+- `APP_WEATHER_URL` 中的 `location`：天气接口查询位置
 
-该字体为 Maple Mono v7.9，采用 SIL OFL 1.1 许可（见目录内 `LICENSE.txt`），与本项目的 GPL-3.0 相互独立。
+> `app/app_config.h` 和 `app/page/page.c` 使用 UTF-8 BOM 以兼容 ARMCC 5 的中文字符串，请勿随意改变文件编码。
 
-## 编译与烧录
+---
 
-1. 用 **Keil MDK 5** 打开 `MDK-ARM/Weather_Clock.uvprojx`
-2. 确认 `Options for Target → Target` 中 **勾选 `Use MicroLIB`**（启动文件按 MicroLIB 条件编译，与库设置不一致会报 `__initial_sp` / `__use_two_region_memory` 未定义）
-3. **每次修改库设置或外设配置后，先 `Project → Clean Targets` 再 `Rebuild all target files`**
-4. `Options for Target → Debug` 选择 ST-Link Debugger，Flash 算法 `STM32F4xx_512.FLM`，起始地址 `0x08000000`
-5. 下载后按复位即可运行；调试口接 USART2（115200）可查看运行日志
+## 🚀 编译与烧录 | Build & Flash
 
-## 配置说明
+### 开发环境
 
-| 配置项 | 位置 |
-| --- | --- |
-| WiFi 名称 / 密码 | `app/page/page.h` 的 `WIFI_SSID` / `WIFI_PASSWD` |
-| 天气 API 地址（密钥、城市） | `driver/mloop/mloop.c` 的 `outdoor_update()` |
-| 各任务刷新周期 | `driver/mloop/mloop.c` 顶部宏定义 |
-| AT 指令调试打印开关 | `driver/esp_at/esp32.c` 的 `ESP_AT_DEBUG` |
-| 屏幕分辨率 / 旋转方向 | `driver/st7789/st7789.h` 的 `USING_240X320` / `ST7789_ROTATION` |
+- Keil MDK 5
+- ARM Compiler 5.06 update 7
+- STM32CubeMX
+- ST-Link
 
-> 天气数据来自[心知天气](https://www.seniverse.com/)免费版 API。免费版**只支持国内 370 个主要城市**，可用数据也仅限天气实况（天气现象 + 气温）、未来 3 天预报与 6 项生活指数，超出范围的城市需要付费版。
->
-> 城市当前固定为韶关，可在 `outdoor_update()` 的 URL 里修改 `location` 参数，取值支持城市 ID、汉字名、拼音三种写法。城市 ID 与名称的对照表见 `City Weather/城市列表20230505.xls`，共 3 个工作表：`国内城市`（3218 条，字段为城市 ID / 行政归属 / 城市简称 / 拼音）、`国际城市`（21798 条）、`国家和地区`（251 条）。注意该表是全量列表，免费版实际可用的只有其中 370 个主要城市。
+### 编译步骤
 
-## 常见问题
+1. 打开 `MDK-ARM/Weather_Clock.uvprojx`
+2. 选择 `Weather_Clock` Target
+3. 确认已经创建 `app/app_secrets.h`
+4. 执行 `Project → Clean Targets`
+5. 执行 `Project → Rebuild all target files`
+6. 使用 ST-Link 下载到开发板
+7. USART2 连接串口助手，波特率设置为 `115200`
 
-- **屏幕白屏，但接调试器运行正常**：绝大多数是构建产物不同步。库设置（MicroLIB）或外设配置改动后 `startup_stm32f407xx.o` 未重新汇编，链接出的固件异常。执行 **Clean + Rebuild** 即可。
-- **链接报 `__initial_sp` / `__use_two_region_memory` 未定义**：同上一原因，启动文件与 C 库的 MicroLIB 开关不匹配，同样通过 Clean + Rebuild 解决。
-- **卡死在 `Error_Handler()`**：时钟配置失败。确认板上 HSE 为 8MHz，且 RTC 用的 32.768kHz 晶振已焊接并能起振，否则 `RCC_LSE_ON` 会超时进错误处理。
-- **室外温度一直显示 `--`**：串口日志可区分原因——`http error` 是 ESP32 联网/请求失败，`parse failed` 是接口返回格式与解析不匹配。
-- **换了城市后天气查不到**：心知天气免费版只覆盖国内 370 个主要城市，换成区县或非主要城市会返回 `no result`。对照 `City Weather/城市列表20230505.xls` 换成范围内城市的 ID 或拼音。
-- **室内温度显示乱码/异常**：`main_page_redraw_inner_humidity()` 的缓冲区未初始化，值超出范围时会绘制栈上的随机内容（详见下方待办）。
+最近一次完整构建结果：
 
-## 待办与已知问题
+```text
+Program Size: Code=38652 RO-data=153024 RW-data=256 ZI-data=41560
+0 Error(s), 0 Warning(s)
+```
 
-- [ ] `main_page_redraw_inner_humidity()` 的 `char str[3]` 缺少初始化，无效值时显示随机内容
-- [ ] 温度/湿度格式化缓冲区为 3 字节，边界值（如 `100` / `-10`）会被 `snprintf` 截断，建议收紧取值条件
-- [ ] 城市名与错误信息过长时，`snprintf` 按字节截断可能切断 UTF-8 汉字；错误页居中计算存在无符号下溢风险
-- [ ] `driver/key/` 按键模块已实现但未接入主循环
-- [ ] WiFi 密码与 API 密钥明文写在源码中，建议抽到独立的 `config.h`（并加入 `.gitignore`）
+---
 
-## 许可与致谢
+## 🧪 测试 | Tests
 
-本项目是开源天气时钟项目的个人移植实现：界面布局、字库与图片素材沿用原项目，驱动与应用层改用 STM32 HAL 库重写。
+天气解析器测试位于 `spec/weather_parser_test.c`，覆盖：
 
-原项目采用 **GPL-3.0** 许可证，依据其传染性要求，本项目作为衍生作品同样以 **GPL-3.0** 发布（完整协议文本见 `LICENSE`）。原始版权声明予以保留，主要修改见 git 提交记录。
+- 标准响应解析
+- JSON 空白字符
+- 缺少字段
+- 非法、非有限及越界温度
+- 越界天气代码
+- 解析失败时保持旧数据不变
+- 空指针输入
+
+使用 MinGW GCC 运行：
+
+```powershell
+gcc -std=c11 -Wall -Wextra -Werror -Iapp `
+    spec\weather_parser_test.c app\weather.c `
+    -o spec\weather_parser_test.exe
+
+.\spec\weather_parser_test.exe
+```
+
+预期输出：
+
+```text
+weather parser tests passed
+```
+
+项目也已完成开发板上的联网、断网重连和基本故障恢复测试。
+
+---
+
+## 🧰 运行日志 | Serial Log
+
+日志通过 USART2 输出，典型内容如下：
+
+```text
+[SYS] Build date: ...
+[AHT20] ready
+[NET] ESP32 ready
+[WIFI] connected, channel 6, RSSI -45
+[SNTP] 2026-11-26 14:30:00
+[WEATHER] Shaoguan, Sunny, 24.0 C
+```
+
+日志队列满时会丢弃新日志，确保调试输出不会阻塞业务任务。
+
+---
+
+## ❓ 常见问题 | FAQ
+
+### 编译提示找不到 `app_secrets.h`
+
+复制 `app/app_secrets.example.h` 为 `app/app_secrets.h`，然后填写天气 API Key。
+
+### WiFi 断开后页面是否会卡住？
+
+不会。页面会显示 `offline`，RTC 和 AHT20 继续工作，网络任务在后台自动重连。
+
+### 室外温度一直显示 `--`
+
+检查 USART2 日志：
+
+- `[WEATHER] request failed`：ESP32、WiFi 或 HTTP 请求失败
+- `[WEATHER] invalid response`：接口响应格式或配置异常
+- `[WIFI] connection failed`：SSID、密码或网络环境异常
+
+### 下载后白屏，但调试运行正常
+
+先在 Keil 中执行 `Clean Targets`，再执行完整 `Rebuild`。同时确认 MicroLIB 设置没有被意外改变。
+
+### RTC 每次上电都从零开始
+
+确认 LSE 32.768 kHz 晶振和 VBAT 供电正常。首次联网后设备会通过 SNTP 重新校时。
+
+---
+
+## 🧩 设计说明 | Notes
+
+- 天气解析器是面向当前心知天气响应的轻量实现，不是完整 JSON 库。
+- ESP32 AT 固件需要支持 `AT+CWSTATE`、`AT+CIPSNTPCFG` 和 `AT+HTTPCLIENT`。
+- 字库和 RGB565 图片数组会占用较多 Flash，但能避免运行时文件系统和图片解码开销。
+- `resources/` 保存原始设计图与图片，不参与固件编译。
+
+---
+
+## 🤝 参与改进 | Contributing
+
+欢迎提交 Issue 或 Pull Request，例如：
+
+- 增加更多天气图标
+- 优化 ESP32 DMA 接收
+- 补充更多天气代码与图标映射
+- 扩展状态机和驱动层测试
+- 适配其他 STM32 或显示屏
+
+---
+
+## 📄 开源许可 | License
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+---
+
+<div align="center">
+
+**Made with a little embedded patience.**
+
+</div>

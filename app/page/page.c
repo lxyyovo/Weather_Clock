@@ -1,204 +1,212 @@
+﻿#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
-#include <string.h>
-#include "st7789.h"
+
+#include "app_config.h"
 #include "fonts.h"
 #include "page.h"
-#include "rtctime.h"
+#include "st7789.h"
+#include "ui.h"
 
-static const uint16_t color_bg_time = 0xFFDF;//#F8F8F8
-static const uint16_t color_bg_inner = 0x8EDD;//#88D9EA
-static const uint16_t color_bg_outdoor = 0xFC29;//#FE874B
+#define COLOR_TIME_BACKGROUND       0xFFDFU
+#define COLOR_INDOOR_BACKGROUND     0x8EDDU
+#define COLOR_OUTDOOR_BACKGROUND    0xFC29U
+#define COLOR_SECONDARY_TEXT        0x8C71U
 
-// 计算字符串按指定字体渲染后的总像素宽度（UTF-8 汉字占3字节）
-static uint16_t str_width(const char *s, const font_def_t *f)
+static void fill_area(uint16_t x1, uint16_t y1,
+                      uint16_t x2, uint16_t y2,
+                      uint16_t color)
 {
-    uint16_t w = 0;
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        if (*p < 0x80) { p++; w += f->ascii_w; }
-        else { p += 3; w += f->cn_w; }
-    }
-    return w;
+    ui_fill_color(x1, y1,
+                  (uint16_t)(x2 - x1 + 1U),
+                  (uint16_t)(y2 - y1 + 1U),
+                  color);
 }
 
-// 重绘WiFi SSID
+static const char *weekday_text(uint8_t weekday)
+{
+    static const char *const weekdays[] =
+    {
+        "X", "一", "二", "三", "四", "五", "六", "天"
+    };
+
+    return weekday <= 7U ? weekdays[weekday] : weekdays[0];
+}
+
+static const unsigned char *weather_icon(int code)
+{
+    if (code == 0 || code == 2 || code == 38)
+    {
+        return gImage_icon_qing;
+    }
+    if (code == 1 || code == 3)
+    {
+        return gImage_icon_yueliang;
+    }
+    if (code == 4 || code == 9)
+    {
+        return gImage_icon_yintian;
+    }
+    if (code >= 5 && code <= 8)
+    {
+        return gImage_icon_duoyun;
+    }
+    if (code == 11 || code == 12)
+    {
+        return gImage_icon_leizhenyu;
+    }
+    if (code >= 10 && code <= 19)
+    {
+        return gImage_icon_zhongyu;
+    }
+    if (code >= 20 && code <= 25)
+    {
+        return gImage_icon_zhongxue;
+    }
+
+    return gImage_icon_na;
+}
+
 void main_page_redraw_wifi_ssid(const char *ssid)
 {
-    char str[21];
-    snprintf(str, sizeof(str), "%20s", ssid);
-    ST7789_DrawString(50, 23, str, &font_16, 0x8C71, color_bg_time);
+    char text[21];
+
+    if (ssid == NULL)
+    {
+        return;
+    }
+
+    (void)snprintf(text, sizeof(text), "%20.20s", ssid);
+    ui_write_string(50U, 23U, text,
+                    COLOR_SECONDARY_TEXT, COLOR_TIME_BACKGROUND, &font_16);
 }
 
-// 重绘时间
-void main_page_redraw_time(rtc_date_time_t *time)
+void main_page_redraw_time(const rtc_date_time_t *time)
 {
-    char str[6];
-    snprintf(str, sizeof(str), "%02u%c%02u", time->hour, (time->second % 2 == 0) ? ':' : ' ', time->minute);
-    ST7789_DrawString(29, 42, str, &font_76, BLACK, color_bg_time);
+    char text[6];
+
+    if (time == NULL)
+    {
+        return;
+    }
+
+    (void)snprintf(text, sizeof(text), "%02u%c%02u",
+                   time->hour, (time->second & 1U) == 0U ? ':' : ' ', time->minute);
+    ui_write_string(29U, 42U, text, BLACK, COLOR_TIME_BACKGROUND, &font_76);
 }
 
-// 重绘日期
-void main_page_redraw_date(rtc_date_time_t *date)
+void main_page_redraw_time_colon(bool visible)
 {
-    char str[24];
-    snprintf(str, sizeof(str), "%04u/%02u/%02u 星期%s", date->year, date->month, date->day,
-        date->weekday == 1 ? "一":
-        date->weekday == 2 ? "二":
-        date->weekday == 3 ? "三":
-        date->weekday == 4 ? "四":
-        date->weekday == 5 ? "五":
-        date->weekday == 6 ? "六":
-        date->weekday == 7 ? "天":
-        "X"
-    );
-    ST7789_DrawString(35, 121, str, &font_20, 0x8C71, color_bg_time);
+    ui_write_string((uint16_t)(29U + 2U * font_76.ascii_w), 42U, ":",
+                    visible ? BLACK : COLOR_TIME_BACKGROUND,
+                    COLOR_TIME_BACKGROUND, &font_76);
 }
 
-// 重绘室内温度
+void main_page_redraw_date(const rtc_date_time_t *date)
+{
+    char text[24];
+
+    if (date == NULL)
+    {
+        return;
+    }
+
+    (void)snprintf(text, sizeof(text), "%04u/%02u/%02u 星期%s",
+                   date->year, date->month, date->day,
+                   weekday_text(date->weekday));
+    ui_write_string(35U, 121U, text,
+                    COLOR_SECONDARY_TEXT, COLOR_TIME_BACKGROUND, &font_20);
+}
+
 void main_page_redraw_inner_temperature(float temperature)
 {
-    char str[3] = {'-', '-'};
-    if (temperature > -10.0f && temperature <= 100.0f)
-        snprintf(str, sizeof(str), "%2.0f", temperature);
-    ST7789_DrawString(30, 192, str, &font_54_bold, BLACK, color_bg_inner);
+    char text[3] = "--";
+
+    if (temperature > -9.5f && temperature < 99.5f)
+    {
+        (void)snprintf(text, sizeof(text), "%2.0f", temperature);
+    }
+
+    ui_write_string(30U, 192U, text, BLACK, COLOR_INDOOR_BACKGROUND, &font_54_bold);
 }
 
-// 重绘室内湿度
 void main_page_redraw_inner_humidity(float humidity)
 {
-    char str[3];
-    if (humidity > 0.0f && humidity <= 99.99f)
-        snprintf(str, sizeof(str), "%2.0f", humidity);
-    ST7789_DrawString(25, 239, str, &font_64, BLACK, color_bg_inner);
+    char text[3] = "--";
+
+    if (humidity >= 0.0f && humidity < 99.5f)
+    {
+        (void)snprintf(text, sizeof(text), "%2.0f", humidity);
+    }
+
+    ui_write_string(25U, 239U, text, BLACK, COLOR_INDOOR_BACKGROUND, &font_64);
 }
 
-// 重绘城市
 void main_page_redraw_outdoor_city(const char *city)
 {
-    char str[9];
-    snprintf(str, sizeof(str), "%s", city);
-    ST7789_DrawString(127, 170, str, &font_24_semibold, BLACK, color_bg_outdoor);
+    char text[9];
+
+    if (city == NULL)
+    {
+        return;
+    }
+
+    (void)snprintf(text, sizeof(text), "%s", city);
+    ui_write_string(127U, 170U, text, BLACK, COLOR_OUTDOOR_BACKGROUND,
+                    &font_24_semibold);
 }
 
-// 重绘室外温度
 void main_page_redraw_outdoor_temperature(float temperature)
 {
-    char str[3] = {'-', '-'};
-    if (temperature > -10.0f && temperature <= 100.0f)
-        snprintf(str, sizeof(str), "%2.0f", temperature);
-    ST7789_DrawString(135, 190, str, &font_54_bold, BLACK, color_bg_outdoor);
+    char text[3] = "--";
+
+    if (temperature > -9.5f && temperature < 99.5f)
+    {
+        (void)snprintf(text, sizeof(text), "%2.0f", temperature);
+    }
+
+    ui_write_string(135U, 190U, text, BLACK, COLOR_OUTDOOR_BACKGROUND,
+                    &font_54_bold);
 }
 
-// 重绘天气图标
-void main_page_redraw_outdoor_weather_icon(const int code)
+void main_page_redraw_outdoor_weather_icon(int code)
 {
-    const unsigned char *icon;
-    if (code == 0 || code == 2 || code == 38)
-        icon = gImage_icon_qing;
-    else if (code == 1 || code == 3)
-        icon = gImage_icon_yueliang;
-    else if (code == 4 || code == 9)
-        icon = gImage_icon_yintian;
-    else if (code == 5 || code == 6 || code == 7 || code == 8)
-        icon = gImage_icon_duoyun;
-    else if (code == 10 || code == 13 || code == 14 || code == 15 || code == 16 || code == 17 || code == 18 || code == 19)
-        icon = gImage_icon_zhongyu;
-    else if (code == 11 || code == 12)
-        icon = gImage_icon_leizhenyu;
-    else if (code == 20 || code == 21 || code == 22 || code == 23 || code == 24 || code == 25)
-        icon = gImage_icon_zhongxue;
-    else // 扬沙、龙卷风等
-        icon = gImage_icon_na;
-
-    ST7789_DrawImage(166, 240, 54, 54, (uint16_t *)icon);
+    ui_draw_image(166U, 240U, 54U, 54U,
+                  (const uint16_t *)weather_icon(code));
 }
-
 
 void welcome_page(void)
 {
-    ST7789_Fill_Color(BLACK);//背景颜色
-    ST7789_DrawImage(30, 10, 180, 180, (uint16_t *)gImage_hua);
-    ST7789_DrawString(40, 205, "梅花嵌入式", &font_32, 0xEC12, BLACK);
-    ST7789_DrawString(56, 237, "天气时钟", &font_32, 0x553F, BLACK);
-    ST7789_DrawString(40, 280, "loading...", &font_24_bold, WHITE, BLACK);
-}
-
-void error_page(const char *msg)
-{
-    uint16_t startx = (ST7789_WIDTH - str_width(msg, &font_20)) / 2;//居中显示
-
-    ST7789_Fill_Color(BLACK);//背景颜色
-    ST7789_DrawImage(40, 37, 160, 160, (uint16_t *)gImage_error);
-    ST7789_DrawString(startx, 245, msg, &font_20, YELLOW, BLACK);
-}
-
-void wifi_page(void)
-{
-    static const char *ssid = WIFI_SSID;
-    uint16_t startx = (ST7789_WIDTH - str_width(ssid, &font_20)) / 2;//居中显示
-
-    ST7789_Fill_Color(BLACK);//背景颜色
-    ST7789_DrawImage(30, 15, 180, 164, (uint16_t *)gImage_wifi);
-    ST7789_DrawString(88, 191, "WIFI", &font_32, 0x07FD, BLACK);
-    ST7789_DrawString(startx, 231, ssid, &font_20, WHITE, BLACK);
-    ST7789_DrawString(84, 263, "连接中", &font_24_bold, 0x963F, BLACK);
+    ui_fill_color(0U, 0U, UI_WIDTH, UI_HEIGHT, BLACK);
+    ui_draw_image(30U, 10U, 180U, 180U, (const uint16_t *)gImage_hua);
+    ui_write_string(40U, 205U, "梅花嵌入式", 0xEC12U, BLACK, &font_32);
+    ui_write_string(56U, 237U, "天气时钟", 0x553FU, BLACK, &font_32);
+    ui_write_string(40U, 280U, "loading...", WHITE, BLACK, &font_24_bold);
 }
 
 void main_page(void)
 {
-    ST7789_Fill_Color(BLACK);//背景颜色
+    ui_fill_color(0U, 0U, UI_WIDTH, UI_HEIGHT, BLACK);
 
-    //上矩形部分
-    do {
-        ST7789_Fill(15, 15, 224, 154, color_bg_time);
-        ST7789_DrawImage(23, 20, 24, 24, (uint16_t *)gImage_icon_wifi);//WiFi 图标
-        main_page_redraw_wifi_ssid(WIFI_SSID);//SSID 文字
-        ST7789_DrawString(29, 42, "--:--", &font_76, BLACK, color_bg_time);//时间 
-        ST7789_DrawString(35, 121, "----/--/-- 星期X", &font_20, 0x8C71, color_bg_time);//日期 "2026/09/28 星期一"
-    } while (0);    // 循环一次
+    fill_area(15U, 15U, 224U, 154U, COLOR_TIME_BACKGROUND);
+    ui_draw_image(23U, 20U, 24U, 24U, (const uint16_t *)gImage_icon_wifi);
+    main_page_redraw_wifi_ssid("offline");
+    ui_write_string(29U, 42U, "--:--", BLACK, COLOR_TIME_BACKGROUND, &font_76);
+    ui_write_string(35U, 121U, "----/--/-- 星期X",
+                    COLOR_SECONDARY_TEXT, COLOR_TIME_BACKGROUND, &font_20);
 
-    //左下矩形部分
-    do {
-        ST7789_Fill(15, 165, 114, 304, color_bg_inner);
-        ST7789_DrawString(18, 170, "室内环境", &font_24_semibold, BLACK, color_bg_inner);
-        ST7789_DrawString(86, 191, "C", &font_32, BLACK, color_bg_inner);
-        ST7789_DrawString(91, 262, "%", &font_32, BLACK, color_bg_inner);
-        main_page_redraw_inner_temperature(999.9f);//室内温度 --
-        main_page_redraw_inner_humidity(999.9f);//室内湿度 --
-    } while (0);    // 循环一次
+    fill_area(15U, 165U, 114U, 304U, COLOR_INDOOR_BACKGROUND);
+    ui_write_string(18U, 170U, "室内环境", BLACK,
+                    COLOR_INDOOR_BACKGROUND, &font_24_semibold);
+    ui_write_string(86U, 191U, "C", BLACK, COLOR_INDOOR_BACKGROUND, &font_32);
+    ui_write_string(91U, 262U, "%", BLACK, COLOR_INDOOR_BACKGROUND, &font_32);
+    main_page_redraw_inner_temperature(999.9f);
+    main_page_redraw_inner_humidity(999.9f);
 
-
-    //右下矩形部分
-    do {
-        ST7789_Fill(125, 165, 224, 304, color_bg_outdoor);
-        ST7789_DrawString(192, 189, "C", &font_32, BLACK, color_bg_outdoor);
-        ST7789_DrawImage(136, 243, 21, 51, (uint16_t *)gImage_icon_wenduji);
-        main_page_redraw_outdoor_city("韶关");//城市 
-        main_page_redraw_outdoor_temperature(999.9f);//室外温度
-        main_page_redraw_outdoor_weather_icon(-1);//天气图标
-    } while (0);    // 循环一次
-}
-
-void main2_page(void)
-{
-    ST7789_Fill_Color(BLACK);//背景颜色
-
-    //上矩形部分
-    do {
-        ST7789_Fill(15, 15, 224, 154, color_bg_time);
-       
-    } while (0);    // 循环一次
-
-    //左下矩形部分
-    do {
-        ST7789_Fill(15, 165, 114, 304, color_bg_inner);
-    
-    } while (0);    // 循环一次
-
-
-    //右下矩形部分
-    do {
-        ST7789_Fill(125, 165, 224, 304, color_bg_outdoor);
-   
-    } while (0);    // 循环一次
+    fill_area(125U, 165U, 224U, 304U, COLOR_OUTDOOR_BACKGROUND);
+    main_page_redraw_outdoor_city(APP_WEATHER_CITY);
+    ui_write_string(192U, 189U, "C", BLACK, COLOR_OUTDOOR_BACKGROUND, &font_32);
+    ui_draw_image(136U, 243U, 21U, 51U, (const uint16_t *)gImage_icon_wenduji);
+    main_page_redraw_outdoor_temperature(999.9f);
+    main_page_redraw_outdoor_weather_icon(-1);
 }
