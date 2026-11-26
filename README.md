@@ -159,3 +159,5 @@ Weather_Clock/
 本项目是开源天气时钟项目的个人移植实现：界面布局、字库与图片素材沿用原项目，驱动与应用层改用 STM32 HAL 库重写。
 
 原项目采用 **GPL-3.0** 许可证，依据其传染性要求，本项目作为衍生作品同样以 **GPL-3.0** 发布（完整协议文本见 `LICENSE`）。原始版权声明予以保留，主要修改见 git 提交记录。
+
+[查看 FreeRTOS 版本](https://github.com/lxyyovo/Weather_Clock/tree/freertos)
